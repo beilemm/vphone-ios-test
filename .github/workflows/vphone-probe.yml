@@ -14,6 +14,10 @@ jobs:
           git fetch --depth 1 origin a2669ee43a65a87d6cd267a56372ce8b52d6aa96
           git checkout FETCH_HEAD
           git submodule update --init util/mlib
+      - name: Patch Int128 comparison for the interpreter build
+        run: |
+          sed -i '' 's/spi->iomem\.size == 0/memory_region_size(\&spi->iomem) == 0/' qemu/hw/ssi/apple_spi.c
+          grep -n "memory_region_size(&spi->iomem) == 0" qemu/hw/ssi/apple_spi.c
       - name: Configure (headless, TCG interpreter)
         run: |
           mkdir qemu/build && cd qemu/build
@@ -21,7 +25,7 @@ jobs:
             --disable-hvf --disable-cocoa --disable-sdl --disable-gtk \
             --disable-werror
       - name: Build
-        run: ninja -C qemu/build qemu-system-aarch64
+        run: ninja -C qemu/build -k 0 qemu-system-aarch64
       - name: Check for the vresearch101 machine
         run: qemu/build/qemu-system-aarch64 -M help | grep -i vresearch
       - name: Save configure log
