@@ -1,0 +1,32 @@
+name: vphone-probe
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Install dependencies
+        run: brew install ninja pkgconf glib pixman libslirp lzfse zstd nettle gnutls
+      - name: Fetch vphone QEMU source
+        run: |
+          git init qemu && cd qemu
+          git remote add origin https://github.com/YahiaAngelo/qemu-vphone.git
+          git fetch --depth 1 origin a2669ee43a65a87d6cd267a56372ce8b52d6aa96
+          git checkout FETCH_HEAD
+          git submodule update --init util/mlib
+      - name: Configure (headless, TCG interpreter)
+        run: |
+          mkdir qemu/build && cd qemu/build
+          ../configure --target-list=aarch64-softmmu --enable-tcg-interpreter \
+            --disable-hvf --disable-cocoa --disable-sdl --disable-gtk \
+            --disable-docs --disable-werror
+      - name: Build
+        run: ninja -C qemu/build qemu-system-aarch64
+      - name: Check for the vresearch101 machine
+        run: qemu/build/qemu-system-aarch64 -M help | grep -i vresearch
+      - name: Save configure log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: meson-log
+          path: qemu/build/meson-logs/meson-log.txt
