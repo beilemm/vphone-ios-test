@@ -6,7 +6,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Install dependencies
-        run: brew install ninja pkgconf glib pixman libslirp lzfse zstd nettle gnutls
+        run: brew install meson ninja dtc pkgconf glib pixman libslirp lzfse zstd nettle gnutls
       - name: Fetch vphone QEMU source
         run: |
           git init qemu && cd qemu
