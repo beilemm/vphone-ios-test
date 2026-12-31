@@ -19,7 +19,7 @@ jobs:
           mkdir qemu/build && cd qemu/build
           ../configure --target-list=aarch64-softmmu --enable-tcg-interpreter \
             --disable-hvf --disable-cocoa --disable-sdl --disable-gtk \
-            --disable-docs --disable-werror
+            --disable-werror
       - name: Build
         run: ninja -C qemu/build qemu-system-aarch64
       - name: Check for the vresearch101 machine
