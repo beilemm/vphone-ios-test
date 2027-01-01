@@ -243,6 +243,15 @@ jobs:
           ./configure --host=aarch64-apple-darwin --prefix=$P --libdir=$P/lib --disable-shared \
             --disable-doc CC="$IOS_CC" CC_FOR_BUILD="$MAC_CC"
           make -j3 && make install
+      - name: libpng
+        run: |
+          printf 'Name: zlib\nDescription: zlib from the iOS SDK\nVersion: 1.2.12\nLibs: -lz\nCflags:\n' > zlib.pc
+          mkdir -p $P/lib/pkgconfig && cp zlib.pc $P/lib/pkgconfig/
+          git clone --depth 1 -b v1.6.50 https://github.com/pnggroup/libpng.git
+          cmake -S libpng -B libpng/build -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DCMAKE_INSTALL_PREFIX=$P -DCMAKE_INSTALL_LIBDIR=lib \
+            -DPNG_SHARED=OFF -DPNG_STATIC=ON -DPNG_TESTS=OFF -DPNG_TOOLS=OFF -DPNG_FRAMEWORK=OFF
+          cmake --build libpng/build -j3 && cmake --install libpng/build
       - name: libfdt
         run: |
           git clone --depth 1 -b v1.7.2 https://github.com/dgibson/dtc.git
@@ -297,6 +306,17 @@ jobs:
           open(p, 'w').write(s)
           PY
           python3 patch_jit.py
+      - name: Patch missing statfs header for iOS
+        run: |
+          cat > patch_statfs.py <<'PY'
+          p = 'qemu/block/file-posix.c'
+          s = open(p).read()
+          a = '#include "qemu/osdep.h"\n'
+          assert s.count(a) == 1
+          s = s.replace(a, a + '#ifdef __APPLE__\n#include <sys/param.h>\n#include <sys/mount.h>\n#endif\n')
+          open(p, 'w').write(s)
+          PY
+          python3 patch_statfs.py
       - name: Configure QEMU for iOS
         run: |
           export PKG_CONFIG_LIBDIR=$P/lib/pkgconfig
@@ -304,9 +324,9 @@ jobs:
           ../configure --target-list=aarch64-softmmu --cross-prefix= --cpu=aarch64 \
             --cc="$IOS_CC" --objcc="$IOS_CC" --host-cc=clang --audio-drv-list= \
             --disable-hvf --disable-cocoa --disable-sdl --disable-gtk \
-            --disable-werror --enable-lzfse \
+            --disable-werror --enable-lzfse --disable-coreaudio \
             --extra-cflags=-I$P/include \
-            --extra-ldflags="-L$P/lib -lnettle -lhogweed -lgmp -ltasn1 -liconv -lresolv -framework Foundation -framework CoreFoundation"
+            --extra-ldflags="-L$P/lib -lnettle -lhogweed -lgmp -ltasn1 -lpng16 -lz -liconv -lresolv -framework Foundation -framework CoreFoundation"
       - name: Build QEMU for iOS
         shell: bash
         run: ninja -C qemu/build -k 0 qemu-system-aarch64 2>&1 | tee build.log
