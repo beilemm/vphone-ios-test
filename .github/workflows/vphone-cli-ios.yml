@@ -12,6 +12,7 @@ jobs:
           import SwiftUI
           import UniformTypeIdentifiers
           import os
+          import Metal
 
           @_silgen_name("csops")
           func csops(_ pid: pid_t, _ ops: UInt32, _ addr: UnsafeMutableRawPointer?, _ size: Int) -> Int32
@@ -22,14 +23,133 @@ jobs:
               return rc == 0 && (flags & 0x1000_0000) != 0  // CS_DEBUGGED
           }
 
-          func loadCore() -> String {
+          let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+          let logURL = docs.appendingPathComponent("qemu.log")
+
+          typealias QemuMain = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> Int32
+
+          func loadCore() -> (QemuMain?, String) {
               let path = (Bundle.main.privateFrameworksPath ?? "") + "/libqemu.dylib"
               guard let handle = dlopen(path, RTLD_NOW) else {
-                  return dlerror().map { String(cString: $0) } ?? "Load failed"
+                  return (nil, dlerror().map { String(cString: $0) } ?? "Load failed")
               }
-              return dlsym(handle, "main") != nil
-                  ? "Core loaded. Entry point found. Not started."
-                  : "Loaded, but the entry point is missing."
+              guard let sym = dlsym(handle, "main") else { return (nil, "Entry point is missing.") }
+              return (unsafeBitCast(sym, to: QemuMain.self), "Core loaded.")
+          }
+
+          struct VMError: Error { let text: String }
+
+          // Same command line as vphone-linux's run-vphone.sh, without GPU and vsock.
+          func qemuArgs(vm: URL, memoryMB: Int) throws -> [String] {
+              let fm = FileManager.default
+              var romName = "AVPBooter.vresearch1.bin"
+              var sepName = "AVPSEPBooter.vresearch1.bin"
+              if let data = try? Data(contentsOf: vm.appendingPathComponent("config.plist")),
+                 let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                 let roms = plist["romImages"] as? [String: String] {
+                  romName = roms["avpBooter"] ?? romName
+                  sepName = roms["avpSEPBooter"] ?? sepName
+              }
+              let missing = ["ecid", "nvram.bin", "Disk.img", romName, sepName].filter {
+                  !fm.fileExists(atPath: vm.appendingPathComponent($0).path)
+              }
+              if !missing.isEmpty { throw VMError(text: "Missing in VM folder: " + missing.joined(separator: ", ")) }
+
+              // QEMU splits options on commas, so commas inside paths are doubled.
+              func file(_ name: String) -> String {
+                  vm.appendingPathComponent(name).path.replacingOccurrences(of: ",", with: ",,")
+              }
+              func text(_ name: String) -> String? {
+                  (try? String(contentsOf: vm.appendingPathComponent(name), encoding: .utf8))?
+                      .trimmingCharacters(in: .whitespacesAndNewlines)
+              }
+              guard let ecid = text("ecid"), !ecid.isEmpty else { throw VMError(text: "Cannot read ecid.") }
+              var machine = "vresearch101,ecid=\(ecid),sep-rom=\(file(sepName))"
+              if let serial = text("serial") { machine += ",serial=\(serial)" }
+
+              var args = ["qemu-system-aarch64", "-M", machine,
+                  "-accel", "tcg,tb-size=256,split-wx=on",
+                  "-smp", "2,maxcpus=3", "-m", "\(memoryMB)M",
+                  "-bios", vm.appendingPathComponent(romName).path,
+                  "-drive", "file=\(file("nvram.bin")),if=pflash,format=raw,offset=16384,file.locking=off",
+                  "-drive", "file=\(file("Disk.img")),if=pflash,format=raw,file.locking=off",
+                  "-drive", "file=\(file("Disk.img")),if=none,id=root-pci,format=raw,file.locking=off",
+                  "-drive", "file=\(file("nvram.bin")),if=none,id=aux-pci,format=raw,offset=16384,file.locking=off",
+                  "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", "none"]
+              if fm.fileExists(atPath: vm.appendingPathComponent("SEPStorage").path) {
+                  args += ["-drive", "file=\(file("SEPStorage")),if=none,id=sep-storage,format=raw,file.locking=off"]
+              }
+              return args
+          }
+
+          func startQemu(_ main: @escaping QemuMain, args: [String]) {
+              freopen(logURL.path, "w", stdout)
+              freopen(logURL.path, "a", stderr)
+              setvbuf(stdout, nil, _IONBF, 0)
+              setvbuf(stderr, nil, _IONBF, 0)
+              setenv("VPHONE_TARGET_PAGE_BITS", "14", 1)
+              setenv("VPHONE_TLB_RANGE_PAGES", "1", 1)
+              setenv("VPHONE_XHCI_NONREMOVABLE", "0x1fe", 1)
+              fputs(args.joined(separator: " ") + "\n", stderr)
+              let thread = Thread {
+                  var argv: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
+                  argv.append(nil)
+                  argv.withUnsafeMutableBufferPointer { buffer in
+                      let code = main(Int32(args.count), buffer.baseAddress!)
+                      fputs("QEMU returned \(code)\n", stderr)
+                  }
+              }
+              thread.stackSize = 16 * 1024 * 1024
+              thread.start()
+          }
+
+          // Loads a guest .metallib on the host GPU and tries to build pipelines from it.
+          func testMetallib(_ url: URL) -> String {
+              let scoped = url.startAccessingSecurityScopedResource()
+              defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+              guard let device = MTLCreateSystemDefaultDevice() else { return "No Metal device." }
+              var out = ["File: \(url.lastPathComponent)", "GPU: \(device.name)",
+                         "iOS: \(ProcessInfo.processInfo.operatingSystemVersionString)"]
+              do {
+                  let data = try Data(contentsOf: url)
+                  out.append("Magic: " + String(decoding: data.prefix(4), as: UTF8.self))
+                  let library = try data.withUnsafeBytes {
+                      try device.makeLibrary(data: DispatchData(bytes: $0) as __DispatchData)
+                  }
+                  let names = library.functionNames
+                  out.append("Library loaded. Functions: \(names.count)")
+                  var passed = 0, failed = 0, skipped = 0
+                  for name in names.prefix(100) {
+                      guard let function = library.makeFunction(name: name) else {
+                          skipped += 1
+                          continue
+                      }
+                      do {
+                          switch function.functionType {
+                          case .kernel:
+                              _ = try device.makeComputePipelineState(function: function)
+                          case .vertex:
+                              let d = MTLRenderPipelineDescriptor()
+                              d.vertexFunction = function
+                              d.isRasterizationEnabled = false
+                              _ = try device.makeRenderPipelineState(descriptor: d)
+                          default:
+                              skipped += 1
+                              continue
+                          }
+                          passed += 1
+                      } catch {
+                          failed += 1
+                          if failed <= 10 { out.append("\(name): \(error.localizedDescription)") }
+                      }
+                  }
+                  out.append("Pipelines OK: \(passed), failed: \(failed), not tested: \(skipped)")
+              } catch {
+                  out.append("Failed: \(error.localizedDescription)")
+              }
+              let report = out.joined(separator: "\n")
+              try? report.write(to: docs.appendingPathComponent("metal-test.log"), atomically: true, encoding: .utf8)
+              return report
           }
 
           @main
@@ -39,14 +159,40 @@ jobs:
 
           struct ContentView: View {
               @AppStorage("memoryMB") private var memoryMB = 2048.0
-              @AppStorage("vmName") private var vmName = ""
+              @State private var vm: URL?
               @State private var jit = jitEnabled()
               @State private var picking = false
+              @State private var started = false
               @State private var message = ""
-              @State private var coreStatus = "Not loaded"
+              @State private var log = ""
+              @State private var pickingLib = false
+              @State private var metalReport = ""
 
               private var totalMB: Double { Double(ProcessInfo.processInfo.physicalMemory) / 1_048_576 }
               private var freeMB: Int { os_proc_available_memory() / 1_048_576 }
+
+              private func run() {
+                  jit = jitEnabled()
+                  guard jit else { message = "Enable JIT first."; return }
+                  guard let vm else { message = "Import a VM folder first."; return }
+                  do {
+                      let args = try qemuArgs(vm: vm, memoryMB: Int(memoryMB))
+                      let (main, status) = loadCore()
+                      guard let main else { message = status; return }
+                      started = true
+                      message = "QEMU started. There is no screen yet; check the log."
+                      startQemu(main, args: args)
+                  } catch let error as VMError {
+                      message = error.text
+                  } catch {
+                      message = error.localizedDescription
+                  }
+              }
+
+              private func readLog() {
+                  let data = (try? Data(contentsOf: logURL)) ?? Data()
+                  log = data.isEmpty ? "Log is empty." : String(decoding: data.suffix(6000), as: UTF8.self)
+              }
 
               var body: some View {
                   NavigationStack {
@@ -63,22 +209,30 @@ jobs:
                               Text(jit ? "Debugger flag set (JIT may work)" : "Not enabled")
                               Button("Check again") { jit = jitEnabled() }
                           }
-                          Section("Emulator core") {
-                              Text(coreStatus).textSelection(.enabled)
-                              Button("Load core") { coreStatus = loadCore() }
-                          }
                           Section("Virtual phone") {
-                              Text(vmName.isEmpty ? "Nothing imported" : vmName)
-                              Button("Import VM folder or file") { picking = true }
-                              Button("Run") {
-                                  message = "Booting is not implemented yet. Nothing was started."
-                              }
+                              Text(vm?.lastPathComponent ?? "Nothing imported")
+                              Button("Import VM folder") { picking = true }
+                              Button("Run") { run() }.disabled(started)
                               if !message.isEmpty { Text(message) }
+                          }
+                          Section("Metal test (also saved as metal-test.log)") {
+                              Button("Test a .metallib") { pickingLib = true }
+                                  .fileImporter(isPresented: $pickingLib, allowedContentTypes: [.data]) { result in
+                                      if case .success(let url) = result { metalReport = testMetallib(url) }
+                                  }
+                              Text(metalReport).font(.caption.monospaced()).textSelection(.enabled)
+                          }
+                          Section("Log (also saved as qemu.log)") {
+                              Button("Refresh log") { readLog() }
+                              Text(log).font(.caption.monospaced()).textSelection(.enabled)
                           }
                       }
                       .navigationTitle("vphone-cli ios")
-                      .fileImporter(isPresented: $picking, allowedContentTypes: [.folder, .data]) { result in
-                          if case .success(let url) = result { vmName = url.lastPathComponent }
+                      .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
+                          if case .success(let url) = result {
+                              _ = url.startAccessingSecurityScopedResource()
+                              vm = url
+                          }
                       }
                   }
               }
@@ -98,6 +252,8 @@ jobs:
           <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
           <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
           <key>UILaunchScreen</key><dict/>
+          <key>UIFileSharingEnabled</key><true/>
+          <key>LSSupportsOpeningDocumentsInPlace</key><true/>
           </dict></plist>
           PLIST
       - uses: actions/download-artifact@v4
@@ -279,6 +435,13 @@ jobs:
             --default-library=static -Dtools=false -Dtests=false -Dpython=disabled \
             -Dyaml=disabled -Dvalgrind=disabled
           ninja -C dtc/build && meson install -C dtc/build
+          # dtc installs a dylib even with --default-library=static, and the
+          # linker prefers it. Remove it and make sure libfdt.a exists.
+          rm -f $P/lib/libfdt*.dylib
+          mkdir fdt-static && cd fdt-static
+          for f in ../dtc/libfdt/*.c; do $IOS_CC -O2 -I../dtc/libfdt -c $f; done
+          rm -f $P/lib/libfdt.a
+          ar rcs $P/lib/libfdt.a *.o
       - name: Fetch vphone QEMU source
         run: |
           git init qemu && cd qemu
@@ -372,6 +535,10 @@ jobs:
           PY
           python3 mklib.py
           xcrun otool -L qemu/build/libqemu.dylib
+          # Fail the build if the core depends on anything that is not on the iPhone.
+          BAD=$(xcrun otool -L qemu/build/libqemu.dylib | tail -n +2 | awk '{print $1}' \
+            | grep -vE '^(/usr/lib/|/System/Library/|@rpath/libqemu\.dylib$)' || true)
+          if [ -n "$BAD" ]; then echo "Missing on device:"; echo "$BAD"; exit 1; fi
           xcrun nm -gU qemu/build/libqemu.dylib | grep -E ' _main$'
       - uses: actions/upload-artifact@v4
         with:
