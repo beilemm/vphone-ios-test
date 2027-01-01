@@ -2,6 +2,7 @@ name: vphone-cli-ios
 on: workflow_dispatch
 jobs:
   app:
+    needs: ios-qemu
     runs-on: macos-15
     steps:
       - name: Write app source
@@ -21,6 +22,16 @@ jobs:
               return rc == 0 && (flags & 0x1000_0000) != 0  // CS_DEBUGGED
           }
 
+          func loadCore() -> String {
+              let path = (Bundle.main.privateFrameworksPath ?? "") + "/libqemu.dylib"
+              guard let handle = dlopen(path, RTLD_NOW) else {
+                  return dlerror().map { String(cString: $0) } ?? "Load failed"
+              }
+              return dlsym(handle, "main") != nil
+                  ? "Core loaded. Entry point found. Not started."
+                  : "Loaded, but the entry point is missing."
+          }
+
           @main
           struct VPhoneUIApp: App {
               var body: some Scene { WindowGroup { ContentView() } }
@@ -32,6 +43,7 @@ jobs:
               @State private var jit = jitEnabled()
               @State private var picking = false
               @State private var message = ""
+              @State private var coreStatus = "Not loaded"
 
               private var totalMB: Double { Double(ProcessInfo.processInfo.physicalMemory) / 1_048_576 }
               private var freeMB: Int { os_proc_available_memory() / 1_048_576 }
@@ -51,11 +63,15 @@ jobs:
                               Text(jit ? "Debugger flag set (JIT may work)" : "Not enabled")
                               Button("Check again") { jit = jitEnabled() }
                           }
+                          Section("Emulator core") {
+                              Text(coreStatus).textSelection(.enabled)
+                              Button("Load core") { coreStatus = loadCore() }
+                          }
                           Section("Virtual phone") {
                               Text(vmName.isEmpty ? "Nothing imported" : vmName)
                               Button("Import VM folder or file") { picking = true }
                               Button("Run") {
-                                  message = "No emulator core in this build yet. Nothing was started."
+                                  message = "Booting is not implemented yet. Nothing was started."
                               }
                               if !message.isEmpty { Text(message) }
                           }
@@ -84,6 +100,10 @@ jobs:
           <key>UILaunchScreen</key><dict/>
           </dict></plist>
           PLIST
+      - uses: actions/download-artifact@v4
+        with:
+          name: libqemu
+          path: Payload/VPhoneUI.app/Frameworks
       - name: Build unsigned IPA
         run: |
           xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -parse-as-library App.swift -o Payload/VPhoneUI.app/VPhoneUI
@@ -338,6 +358,25 @@ jobs:
           tail -30 qemu/build/meson-logs/meson-log.txt || true
       - name: Check the binary is for iOS
         run: xcrun vtool -show-build qemu/build/qemu-system-aarch64
+      - name: Link QEMU as a library
+        run: |
+          cat > mklib.py <<'PY'
+          import shlex, subprocess
+          cmds = subprocess.check_output(['ninja', '-C', 'qemu/build', '-t', 'commands',
+                                          'qemu-system-aarch64-unsigned'], text=True)
+          args = shlex.split(cmds.strip().splitlines()[-1])
+          args = [a for a in args if a not in ('-fno-pie', '-no-pie', '-fPIE', '-Wl,-no_pie', '-Wl,-pie')]
+          args[args.index('-o') + 1] = 'libqemu.dylib'
+          args[1:1] = ['-dynamiclib', '-install_name', '@rpath/libqemu.dylib']
+          subprocess.run(args, cwd='qemu/build', check=True)
+          PY
+          python3 mklib.py
+          xcrun otool -L qemu/build/libqemu.dylib
+          xcrun nm -gU qemu/build/libqemu.dylib | grep -E ' _main$'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libqemu
+          path: qemu/build/libqemu.dylib
       - name: Save results
         if: always()
         uses: actions/upload-artifact@v4
