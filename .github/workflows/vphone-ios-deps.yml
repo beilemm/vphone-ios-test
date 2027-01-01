@@ -70,7 +70,7 @@ jobs:
         run: |
           git clone --depth 1 -b 2.84.4 https://github.com/GNOME/glib.git
           meson setup glib/build glib --cross-file ios.cross --prefix=$P --libdir=lib \
-            --default-library=static -Dtests=false -Dnls=disabled -Dintrospection=disabled
+            --default-library=static -Dtests=false -Dnls=disabled -Dintrospection=disabled -Dpcre2:jit=disabled
           ninja -C glib/build && meson install -C glib/build
       - name: pixman
         run: |
