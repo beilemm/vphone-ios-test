@@ -113,10 +113,10 @@ jobs:
         run: |
           sed -i '' 's/CLOCK_BOOTTIME, &ts/CLOCK_MONOTONIC, \&ts/' qemu/hw/usb/dev-hid.c
           grep -n "CLOCK_MONOTONIC, &ts" qemu/hw/usb/dev-hid.c
-      - name: Configure (headless, TCG interpreter)
+      - name: Configure (headless, TCG JIT)
         run: |
           mkdir qemu/build && cd qemu/build
-          ../configure --target-list=aarch64-softmmu --enable-tcg-interpreter \
+          ../configure --target-list=aarch64-softmmu \
             --disable-hvf --disable-cocoa --disable-sdl --disable-gtk \
             --disable-werror
       - name: Build
