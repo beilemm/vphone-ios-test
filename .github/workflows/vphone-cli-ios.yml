@@ -1,0 +1,140 @@
+name: vphone-cli-ios
+on: workflow_dispatch
+jobs:
+  app:
+    runs-on: macos-15
+    steps:
+      - name: Write app source
+        run: |
+          mkdir -p Payload/VPhoneUI.app
+          cat > App.swift <<'SWIFT'
+          import SwiftUI
+          import UniformTypeIdentifiers
+          import os
+
+          @_silgen_name("csops")
+          func csops(_ pid: pid_t, _ ops: UInt32, _ addr: UnsafeMutableRawPointer?, _ size: Int) -> Int32
+
+          func jitEnabled() -> Bool {
+              var flags: UInt32 = 0
+              let rc = csops(getpid(), 0, &flags, MemoryLayout<UInt32>.size)
+              return rc == 0 && (flags & 0x1000_0000) != 0  // CS_DEBUGGED
+          }
+
+          @main
+          struct VPhoneUIApp: App {
+              var body: some Scene { WindowGroup { ContentView() } }
+          }
+
+          struct ContentView: View {
+              @AppStorage("memoryMB") private var memoryMB = 2048.0
+              @AppStorage("vmName") private var vmName = ""
+              @State private var jit = jitEnabled()
+              @State private var picking = false
+              @State private var message = ""
+
+              private var totalMB: Double { Double(ProcessInfo.processInfo.physicalMemory) / 1_048_576 }
+              private var freeMB: Int { os_proc_available_memory() / 1_048_576 }
+
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          Section("Memory") {
+                              Slider(value: $memoryMB, in: 512...max(1024, totalMB), step: 256)
+                              Text("VM RAM: \(Int(memoryMB)) MB")
+                              Text("Available to this app now: \(freeMB) MB")
+                              if Int(memoryMB) > freeMB {
+                                  Text("Too high: iOS would likely kill the app.").foregroundStyle(.red)
+                              }
+                          }
+                          Section("JIT") {
+                              Text(jit ? "Debugger flag set (JIT may work)" : "Not enabled")
+                              Button("Check again") { jit = jitEnabled() }
+                          }
+                          Section("Virtual phone") {
+                              Text(vmName.isEmpty ? "Nothing imported" : vmName)
+                              Button("Import VM folder or file") { picking = true }
+                              Button("Run") {
+                                  message = "No emulator core in this build yet. Nothing was started."
+                              }
+                              if !message.isEmpty { Text(message) }
+                          }
+                      }
+                      .navigationTitle("vphone-cli ios")
+                      .fileImporter(isPresented: $picking, allowedContentTypes: [.folder, .data]) { result in
+                          if case .success(let url) = result { vmName = url.lastPathComponent }
+                      }
+                  }
+              }
+          }
+          SWIFT
+          cat > Payload/VPhoneUI.app/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+          <key>CFBundleIdentifier</key><string>com.example.vphoneui</string>
+          <key>CFBundleExecutable</key><string>VPhoneUI</string>
+          <key>CFBundleName</key><string>vphone-cli ios</string>
+          <key>CFBundleDisplayName</key><string>vphone-cli ios</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleShortVersionString</key><string>0.1</string>
+          <key>CFBundleVersion</key><string>1</string>
+          <key>MinimumOSVersion</key><string>16.0</string>
+          <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+          <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+          <key>UILaunchScreen</key><dict/>
+          </dict></plist>
+          PLIST
+      - name: Build unsigned IPA
+        run: |
+          xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 -parse-as-library App.swift -o Payload/VPhoneUI.app/VPhoneUI
+          zip -r vphone-cli-ios.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vphone-cli-ios
+          path: vphone-cli-ios.ipa
+  core:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Install dependencies
+        run: brew install meson ninja dtc pkgconf glib pixman libslirp lzfse zstd nettle gnutls
+      - name: Fetch vphone QEMU source
+        run: |
+          git init qemu && cd qemu
+          git remote add origin https://github.com/YahiaAngelo/qemu-vphone.git
+          git fetch --depth 1 origin a2669ee43a65a87d6cd267a56372ce8b52d6aa96
+          git checkout FETCH_HEAD
+          git submodule update --init util/mlib
+      - name: Patch Int128 comparison for the interpreter build
+        run: |
+          sed -i '' 's/spi->iomem\.size == 0/memory_region_size(\&spi->iomem) == 0/' qemu/hw/ssi/apple_spi.c
+          grep -n "memory_region_size(&spi->iomem) == 0" qemu/hw/ssi/apple_spi.c
+      - name: Patch Linux-only clock for macOS
+        run: |
+          sed -i '' 's/CLOCK_BOOTTIME, &ts/CLOCK_MONOTONIC, \&ts/' qemu/hw/usb/dev-hid.c
+          grep -n "CLOCK_MONOTONIC, &ts" qemu/hw/usb/dev-hid.c
+      - name: Configure (headless, TCG interpreter)
+        run: |
+          mkdir qemu/build && cd qemu/build
+          ../configure --target-list=aarch64-softmmu --enable-tcg-interpreter \
+            --disable-hvf --disable-cocoa --disable-sdl --disable-gtk \
+            --disable-werror
+      - name: Build
+        shell: bash
+        run: ninja -C qemu/build -k 0 qemu-system-aarch64 2>&1 | tee build.log
+      - name: Show errors only
+        if: failure()
+        run: |
+          touch build.log
+          grep -E -A4 "error:|Undefined symbols|ld: " build.log | tee errors.txt || true
+      - name: Check for the vresearch101 machine
+        run: qemu/build/qemu-system-aarch64 -M help | grep -i vresearch
+      - name: Save logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          path: |
+            errors.txt
+            build.log
+            qemu/build/meson-logs/meson-log.txt
