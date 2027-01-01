@@ -97,7 +97,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Install dependencies
-        run: brew install meson ninja dtc pkgconf glib pixman libslirp lzfse zstd nettle gnutls
+        run: brew install meson ninja dtc pkgconf glib pixman libslirp lzfse zstd nettle gmp gnutls
       - name: Fetch vphone QEMU source
         run: |
           git init qemu && cd qemu
@@ -113,12 +113,33 @@ jobs:
         run: |
           sed -i '' 's/CLOCK_BOOTTIME, &ts/CLOCK_MONOTONIC, \&ts/' qemu/hw/usb/dev-hid.c
           grep -n "CLOCK_MONOTONIC, &ts" qemu/hw/usb/dev-hid.c
+      - name: Patch Linux-only perf counters for macOS
+        run: |
+          cat > patch_perf.py <<'PY'
+          p = 'qemu/target/arm/helper.c'
+          s = open(p).read()
+          def sub(a, b):
+              global s
+              assert s.count(a) == 1, a
+              s = s.replace(a, b)
+          sub('#include <linux/perf_event.h>\n#include <sys/syscall.h>\n',
+              '#ifdef __linux__\n#include <linux/perf_event.h>\n#include <sys/syscall.h>\n'
+              '#else\n#define PERF_COUNT_HW_INSTRUCTIONS 1\n#define PERF_COUNT_HW_CPU_CYCLES 0\n#endif\n')
+          start = s.index('static int vphone_mark_open(')
+          body = s.index('{\n', start) + 2
+          end = s.index('\n}\n', body) + 1
+          s = (s[:body] + '#ifdef __linux__\n' + s[body:end]
+               + '#else\n    errno = ENOSYS;\n    return -1;\n#endif\n' + s[end:])
+          open(p, 'w').write(s)
+          PY
+          python3 patch_perf.py
       - name: Configure (headless, TCG JIT)
         run: |
           mkdir qemu/build && cd qemu/build
           ../configure --target-list=aarch64-softmmu \
             --disable-hvf --disable-cocoa --disable-sdl --disable-gtk \
-            --disable-werror
+            --disable-werror --enable-lzfse \
+            --extra-cflags=-I/opt/homebrew/include --extra-ldflags=-L/opt/homebrew/lib
       - name: Build
         shell: bash
         run: ninja -C qemu/build -k 0 qemu-system-aarch64 2>&1 | tee build.log
