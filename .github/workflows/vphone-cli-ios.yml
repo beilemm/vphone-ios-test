@@ -139,7 +139,7 @@ jobs:
           ../configure --target-list=aarch64-softmmu \
             --disable-hvf --disable-cocoa --disable-sdl --disable-gtk \
             --disable-werror --enable-lzfse \
-            --extra-cflags=-I/opt/homebrew/include --extra-ldflags=-L/opt/homebrew/lib
+            --extra-cflags=-I/opt/homebrew/include --extra-ldflags="-L/opt/homebrew/lib -lnettle -lhogweed -lgmp"
       - name: Build
         shell: bash
         run: ninja -C qemu/build -k 0 qemu-system-aarch64 2>&1 | tee build.log
